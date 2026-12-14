@@ -45,6 +45,42 @@ export function dataManagerConfigured(): boolean {
  */
 let cache: { token: string; expiresAt: number } | null = null;
 
+// Ne jamais recopier les messages bruts de Google : ils peuvent contenir
+// des valeurs de la requête. Seuls une étape, le statut et les codes/chemins
+// de champ structurés sont conservés dans upload_error et les notifications.
+const OAUTH_ERROR_CODES = new Set([
+  "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
+  "unsupported_grant_type", "invalid_scope", "access_denied", "server_error",
+  "temporarily_unavailable", "deleted_client", "org_internal",
+]);
+
+function diagnosticCodes(error: unknown): string {
+  if (!error || typeof error !== "object") return "";
+  const e = error as {
+    status?: unknown;
+    details?: Array<{ reason?: unknown; fieldViolations?: Array<{ field?: unknown }> }>;
+  };
+  const out = new Set<string>();
+  const code = (v: unknown) => {
+    if (typeof v === "string" && /^[A-Z][A-Z_]{1,63}$/.test(v)) out.add(v);
+  };
+  code(e.status);
+  if (Array.isArray(e.details)) {
+    for (const detail of e.details) {
+      code(detail?.reason);
+      if (!Array.isArray(detail?.fieldViolations)) continue;
+      for (const violation of detail.fieldViolations) {
+        const field = violation?.field;
+        if (
+          typeof field === "string" &&
+          /^(destinations|events|consent)(?:\[\d{1,5}\]|\.[A-Za-z_]{1,36}){0,6}$/.test(field)
+        ) out.add(field);
+      }
+    }
+  }
+  return [...out].slice(0, 4).join(", ");
+}
+
 async function accessToken(): Promise<string> {
   if (cache && Date.now() < cache.expiresAt) return cache.token;
 
@@ -58,15 +94,16 @@ async function accessToken(): Promise<string> {
       grant_type: "refresh_token",
     }),
   });
-  const body = (await res.json()) as {
+  const body = (await res.json().catch(() => null)) as {
     access_token?: string;
     expires_in?: number;
     scope?: string;
-    error_description?: string;
     error?: string;
-  };
-  if (!res.ok || !body.access_token) {
-    throw new Error(body.error_description || body.error || `OAuth HTTP ${res.status}`);
+  } | null;
+  if (!res.ok || !body?.access_token) {
+    const code = body?.error && OAUTH_ERROR_CODES.has(body.error) ? body.error : "";
+    const detail = code || (!body ? "réponse non JSON" : res.ok ? "jeton absent" : "");
+    throw new Error(`OAuth Google HTTP ${res.status}${detail ? ` (${detail})` : ""}`);
   }
   /*
    * Le scope manquant ne se voit qu'au 403 de l'appel suivant, dont le message
@@ -191,19 +228,21 @@ export async function ingestEvent(input: IngestInput): Promise<IngestResult> {
       headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
-    const body = (await res.json().catch(() => ({}))) as {
-      error?: { message?: string };
+    const body = ((await res.json().catch(() => null)) ?? {}) as {
+      error?: unknown;
       /* Les rejets ligne par ligne, quand la requête elle-même passe. */
       errors?: unknown[];
     };
     if (!res.ok) {
-      return { ok: false, error: body.error?.message || `HTTP ${res.status}` };
+      const codes = diagnosticCodes(body.error);
+      return { ok: false, error: `Import Data Manager HTTP ${res.status}${codes ? ` (${codes})` : ""}` };
     }
     if (Array.isArray(body.errors) && body.errors.length) {
-      return { ok: false, error: JSON.stringify(body.errors[0]) };
+      const codes = diagnosticCodes(body.errors[0]);
+      return { ok: false, error: `Import Data Manager : événement rejeté${codes ? ` (${codes})` : ""}` };
     }
     return { ok: true };
   } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    return { ok: false, error: "Import Data Manager : requête réseau interrompue" };
   }
 }
